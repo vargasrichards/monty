@@ -249,6 +249,13 @@ derivative <- list(
     a <- maths$rewrite(expr[[2]])
     maths$times(differentiate(a, name), call("digamma", a))
   },
+  erfc = function(expr, name) {
+    ## d/dx erfc(x) = -2 / sqrt(pi) * exp(-x^2); the constant is
+    ## inlined as a number so that generated code does not need 'pi'
+    a <- maths$rewrite(expr[[2]])
+    maths$times(maths$times(-2 / sqrt(pi), differentiate(a, name)),
+                call("exp", maths$uminus(maths$times(a, a))))
+  },
   lchoose = function(expr, name) {
     ## This case exists only so that we can differentiate binomial
     ## likelihoods, it may not always be a reasonable thing to do,
@@ -384,10 +391,12 @@ maths <- local({
     } else if (.is_unary_minus(a)) {
       a[[2]]
     } else if (rlang::is_call(a, "*")) {
+      ## uminus() rather than [[2]], as the negative factor may be a
+      ## number (e.g., -2 * x) rather than a unary minus call
       if (.is_unary_minus(a[[2]])) {
-        times(a[[2]][[2]], a[[3]])
+        times(uminus(a[[2]]), a[[3]])
       } else if (.is_unary_minus(a[[3]])) {
-        times(a[[2]], a[[3]][[2]])
+        times(a[[2]], uminus(a[[3]]))
       } else {
         times(uminus(a[[2]]), a[[3]])
       }
