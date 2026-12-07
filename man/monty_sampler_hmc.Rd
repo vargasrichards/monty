@@ -16,8 +16,34 @@ monty_sampler_hmc(
 
 \item{n_integration_steps}{The number of HMC steps per step}
 
-\item{vcv}{A variance-covariance matrix for the momentum vector.
-The default uses an identity matrix.}
+\item{vcv}{An optional variance-covariance matrix, used as the
+\emph{inverse mass matrix} (the "metric") of the sampler.  This
+should be an estimate of the posterior variance-covariance of
+the parameters, for example the inverse of the Hessian of the
+negative log density at the mode, or the empirical covariance of
+draws from a pilot chain.  The default (\code{NULL}) uses an identity
+matrix, which works well only when all parameters have similar
+posterior scales and are not strongly correlated.
+
+Using \code{vcv} is equivalent to "whitening" the parameters: writing
+\eqn{\theta = L u} where \eqn{L L^T} is \code{vcv} and running HMC
+with an identity metric on \eqn{u}.  When \code{vcv} matches the
+posterior covariance, the posterior of \eqn{u} has roughly unit
+scale in every direction, so a single step size \code{epsilon} suits
+all parameters, and a good choice of \code{epsilon} depends mainly on
+the number of parameters rather than on their scales.
+
+The matrix applies on the scale on which HMC moves, which is not
+always the scale of the model's parameters.  Parameters with a
+lower bound only (e.g., \eqn{(0, \infty)}) are sampled on the
+scale of \code{log(x - lower)} and parameters bounded on both sides
+on a logit scale; for these parameters \code{vcv} must describe the
+posterior on the transformed scale.  Unbounded parameters are
+not transformed.
+
+Versions of monty before 0.4.15 used \code{vcv} only to draw the
+momentum, which did not leave the posterior invariant for any
+\code{vcv} other than the identity.}
 
 \item{debug}{Logical, indicating if we should save all
 intermediate points and their gradients.  This will add a vector
