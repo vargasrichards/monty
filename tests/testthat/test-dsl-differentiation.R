@@ -522,3 +522,88 @@ test_that("factorise an expression", {
   expect_equal(maths$factorise(quote(a + a)), quote(2 * a))
   expect_equal(maths$factorise(quote(1 + 2)), quote(3))
 })
+
+
+test_that("can negate products with a negative numeric factor", {
+  expect_identical(maths$uminus(call("*", -2, quote(exp(x)))),
+                   quote(2 * exp(x)))
+  expect_identical(maths$uminus(quote(-a * b)), quote(a * b))
+  expect_identical(differentiate(quote(-(-2 * exp(x)) / a), "x"),
+                   quote(2 * exp(x) / a))
+})
+
+
+test_that("can differentiate erfc", {
+  k <- -2 / sqrt(pi)
+  expect_identical(differentiate(quote(erfc(x)), "x"),
+                   bquote(.(k) * exp(-x * x)))
+  expect_identical(differentiate(quote(erfc(y)), "x"), 0)
+  expect_identical(differentiate(quote(erfc(2 * x)), "x"),
+                   bquote(.(2 * k) * exp(.(-4) * x * x)))
+  expect_identical(differentiate(quote(erfc(a * x + b)), "x"),
+                   bquote(.(k) * a * exp(-(a * x + b) * (a * x + b))))
+})
+
+
+## Base R has no erfc; this is the standard identity with the normal
+## cdf, used as an independent reference implementation.
+erfc_ref <- function(x) {
+  2 * pnorm(-x * sqrt(2))
+}
+
+
+test_that("derivative of erfc is correct", {
+  skip_if_not_installed("numDeriv")
+  d <- differentiate(quote(erfc(x)), "x")
+  x <- c(-4, -2.5, -1, -0.3, 0, 0.2, 0.9, 1.7, 3, 5)
+  res <- vapply(x, function(xi) eval(d, list(x = xi)), numeric(1))
+  ## exact analytic form
+  expect_equal(res, -2 / sqrt(pi) * exp(-x^2), tolerance = 1e-14)
+  ## independent numerical derivative of the reference implementation
+  expect_equal(res, vapply(x, numDeriv::grad, numeric(1), func = erfc_ref),
+               tolerance = 1e-8)
+})
+
+
+test_that("erfc derivatives are correct through the chain rule", {
+  skip_if_not_installed("numDeriv")
+  pars <- list(x = 0.37, a = 1.6, b = -0.2)
+  env <- list(erfc = erfc_ref)
+  exprs <- list(
+    quote(erfc(a * x + b)),
+    quote(log(erfc(x^2))),
+    quote(exp(-erfc(x) / a)),
+    quote(erfc(x) * erfc(a - x)),
+    quote(erfc(erfc(b * x))))
+  for (e in exprs) {
+    for (nm in names(pars)) {
+      d <- differentiate(e, nm)
+      f <- function(v) {
+        p <- pars
+        p[[nm]] <- v
+        eval(e, c(p, env))
+      }
+      expect_equal(eval(d, c(pars, env)),
+                   numDeriv::grad(f, pars[[nm]]),
+                   tolerance = 1e-7,
+                   info = sprintf("d/d%s %s", nm, deparse(e)))
+    }
+  }
+})
+
+
+test_that("can differentiate the normal cdf written with erfc", {
+  ## The motivating case: P(y < l) for y ~ Normal(m, s), written as it
+  ## would be in odin, where pnorm is not available
+  e <- quote(0.5 * erfc(-(l - m) / (s * sqrt(2))))
+  pars <- list(l = 2.3, m = 3.1, s = 0.6)
+  env <- c(pars, list(erfc = erfc_ref))
+  z <- (pars$l - pars$m) / pars$s
+  expect_equal(eval(e, env), pnorm(z), tolerance = 1e-14)
+  expect_equal(eval(differentiate(e, "l"), env), dnorm(z) / pars$s,
+               tolerance = 1e-12)
+  expect_equal(eval(differentiate(e, "m"), env), -dnorm(z) / pars$s,
+               tolerance = 1e-12)
+  expect_equal(eval(differentiate(e, "s"), env), -dnorm(z) * z / pars$s,
+               tolerance = 1e-12)
+})
