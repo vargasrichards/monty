@@ -184,11 +184,37 @@ sampler_hmc_details <- function(state, control) {
 }
 
 
+## Returns a function of 'rng' that draws a momentum for each
+## parameter set.  'pars' is a vector (one parameter set) or a matrix
+## with one column per parameter set.
 hmc_momentum <- function(control, model, pars) {
   if (is.null(control$vcv)) {
     n_pars <- length(model$parameters)
-    sample_momentum <- function(rng) {
-      monty_random_n_normal(n_pars, 0, 1, rng)
+    n_sets <- if (is.matrix(pars)) ncol(pars) else 1L
+    ## Every parameter set needs its own, independent momentum.  We
+    ## can be given an rng with one stream per set (the simultaneous
+    ## runner), from which monty_random_n_normal() draws 'n_pars'
+    ## values per stream, or with a single stream for several sets
+    ## (parallel tempering, where each rung is a column of 'pars').
+    ## In the second case we must draw all n_pars * n_sets values
+    ## from the one stream: drawing only 'n_pars' would give every
+    ## rung the same momentum, so that the rungs move in lockstep and
+    ## the joint distribution of the rungs is not left invariant.
+    ## This follows the stream handling in make_rmvnorm(), which is
+    ## used when 'vcv' is given, so that the default and an identity
+    ## 'vcv' draw the same momenta.
+    function(rng) {
+      n_streams <- length(rng)
+      if (n_sets == 1 || n_streams == n_sets) {
+        monty_random_n_normal(n_pars, 0, 1, rng)
+      } else if (n_streams == 1) {
+        matrix(monty_random_n_normal(n_pars * n_sets, 0, 1, rng),
+               n_pars, n_sets)
+      } else {
+        cli::cli_abort(paste(
+          "Expected a random number generator with 1 or {n_sets} streams,",
+          "not {n_streams}"))
+      }
     }
   } else {
     vcv <- sampler_validate_vcv(control$vcv, pars)

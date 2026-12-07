@@ -271,3 +271,140 @@ test_that("can continue a hmc model simultaneously, with debug", {
   expect_equal(dim(res2b$details$pars), c(2, 11, 100, 3))
   expect_equal(dim(res2b$details$accept), c(100, 3))
 })
+
+
+test_that("default momentum gives each parameter set its own draw", {
+  ## Parallel tempering passes several parameter sets (one per rung,
+  ## as columns) with a single rng stream.  Each set must get an
+  ## independent momentum: previously all sets shared one draw.
+  m <- monty_dsl({
+    a ~ Normal(0, 1)
+    b ~ Normal(0, 1)
+  })
+  pars <- matrix(0, 2, 3)
+  sample_momentum <- hmc_momentum(list(vcv = NULL), m, pars)
+
+  rng1 <- monty_rng_create(seed = 1)
+  rng2 <- monty_rng_create(seed = 1)
+  p <- sample_momentum(rng1)
+  expect_equal(dim(p), c(2, 3))
+  expect_equal(p, matrix(monty_random_n_normal(6, 0, 1, rng2), 2, 3))
+  expect_false(any(duplicated(t(p))))
+
+  ## With one stream per parameter set (the simultaneous runner), each
+  ## set's momentum comes from its own stream, as before.
+  rng1 <- monty_rng_create(seed = 1, n_streams = 3)
+  rng2 <- monty_rng_create(seed = 1, n_streams = 3)
+  expect_equal(sample_momentum(rng1), monty_random_n_normal(2, 0, 1, rng2))
+
+  ## A single parameter set is unchanged
+  sample_momentum <- hmc_momentum(list(vcv = NULL), m, c(0, 0))
+  rng1 <- monty_rng_create(seed = 1)
+  rng2 <- monty_rng_create(seed = 1)
+  expect_equal(sample_momentum(rng1), monty_random_n_normal(2, 0, 1, rng2))
+})
+
+
+test_that("default momentum keeps one row per parameter with one parameter", {
+  m <- monty_dsl({
+    a ~ Normal(0, 1)
+  })
+  sample_momentum <- hmc_momentum(list(vcv = NULL), m, matrix(0, 1, 4))
+  p <- sample_momentum(monty_rng_create(seed = 1))
+  expect_equal(dim(p), c(1, 4))
+  expect_false(any(duplicated(as.vector(p))))
+})
+
+
+test_that("default momentum requires a compatible number of rng streams", {
+  m <- monty_dsl({
+    a ~ Normal(0, 1)
+  })
+  sample_momentum <- hmc_momentum(list(vcv = NULL), m, matrix(0, 1, 3))
+  expect_error(
+    sample_momentum(monty_rng_create(seed = 1, n_streams = 2)),
+    "Expected a random number generator with 1 or 3 streams, not 2")
+})
+
+
+test_that("hmc step on several parameter sets keeps them independent", {
+  ## Start four parameter sets from independent exact draws from the
+  ## target, N(1.8, 0.9), and take one HMC step for all of them using
+  ## a single rng stream, as parallel tempering does.  A valid kernel
+  ## leaves the sets independent.  The trajectory length here is
+  ## about a quarter of a period of the leapfrog dynamics, so the end
+  ## point depends almost entirely on the momentum; when the sets
+  ## shared one momentum they ended at nearly the same point
+  ## (correlation 0.98 between sets).
+  m <- monty_dsl({
+    x ~ Normal(1.8, 0.9486833)
+  })
+  sampler <- monty_sampler_hmc(epsilon = 0.5, n_integration_steps = 3)
+  rng <- monty_rng_create(seed = 1)
+  r <- monty_rng_create(seed = 2)
+  n_sets <- 4
+  res <- t(replicate(1000, {
+    pars <- matrix(monty_random_n_normal(n_sets, 1.8, sqrt(0.9), r), 1)
+    chain <- list(pars = pars, density = m$density(pars))
+    state <- sampler$initialise(chain, sampler$control, m, rng)
+    drop(sampler$step(chain, state, sampler$control, m, rng)$pars)
+  }))
+  corr <- cor(res)[upper.tri(diag(n_sets))]
+  expect_lt(max(abs(corr)), 0.15)
+  ## and each set still has the right marginal distribution
+  expect_equal(colMeans(res), rep(1.8, n_sets), tolerance = 0.05)
+  expect_equal(apply(res, 2, var), rep(0.9, n_sets), tolerance = 0.15)
+})
+
+
+test_that("parallel tempering hmc gives the same results with identity vcv", {
+  ## The default momentum and an identity 'vcv' now handle parameter
+  ## sets in the same way.
+  mu <- c(1, 2)
+  s2 <- c(1, 4)
+  likelihood <- monty_model(
+    list(parameters = c("a", "b"),
+         density = function(x) -0.5 * colSums((matrix(x, 2) - mu)^2 / s2),
+         gradient = function(x) -(x - mu) / s2),
+    monty_model_properties(allow_multiple_parameters = TRUE))
+  posterior <- likelihood + monty_dsl({
+    a ~ Normal(0, 10)
+    b ~ Normal(0, 10)
+  })
+  sampler <- function(vcv) {
+    monty_sampler_parallel_tempering(
+      n_rungs = 4,
+      sampler = monty_sampler_hmc(epsilon = 0.2, n_integration_steps = 5,
+                                  vcv = vcv))
+  }
+  set.seed(1)
+  res1 <- monty_sample(posterior, sampler(NULL), 50, n_chains = 2)
+  set.seed(1)
+  res2 <- monty_sample(posterior, sampler(diag(2)), 50, n_chains = 2)
+  expect_identical(res1$pars, res2$pars)
+})
+
+
+test_that("parallel tempering with hmc samples the correct posterior", {
+  ## Posterior is N(1.8, 0.9): likelihood N(2 | x, 1), prior N(0, 3^2).
+  ## With shared momentum across rungs, this chain had a posterior
+  ## variance of about 0.94-0.98 (0.976 +/- 0.007 over six long
+  ## runs); it is now 0.906 +/- 0.005.  The test "hmc step on several
+  ## parameter sets keeps them independent" checks the cause directly.
+  likelihood <- monty_model(
+    list(parameters = "x",
+         density = function(x) dnorm(2, x, 1, log = TRUE),
+         gradient = function(x) 2 - x),
+    monty_model_properties(allow_multiple_parameters = TRUE))
+  posterior <- likelihood + monty_dsl({
+    x ~ Normal(0, 3)
+  })
+  sampler <- monty_sampler_parallel_tempering(
+    n_rungs = 10,
+    sampler = monty_sampler_hmc(epsilon = 0.5, n_integration_steps = 3))
+  set.seed(1)
+  res <- monty_sample(posterior, sampler, 5000)
+  x <- as.vector(res$pars)
+  expect_lt(abs(mean(x) - 1.8), 0.05)
+  expect_lt(abs(var(x) - 0.9), 0.025)
+})
