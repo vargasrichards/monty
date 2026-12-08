@@ -7,8 +7,34 @@
 ##'
 ##' @param n_integration_steps The number of HMC steps per step
 ##'
-##' @param vcv A variance-covariance matrix for the momentum vector.
-##'   The default uses an identity matrix.
+##' @param vcv An optional variance-covariance matrix, used as the
+##'   *inverse mass matrix* (the "metric") of the sampler.  This
+##'   should be an estimate of the posterior variance-covariance of
+##'   the parameters, for example the inverse of the Hessian of the
+##'   negative log density at the mode, or the empirical covariance of
+##'   draws from a pilot chain.  The default (`NULL`) uses an identity
+##'   matrix, which works well only when all parameters have similar
+##'   posterior scales and are not strongly correlated.
+##'
+##'   Using `vcv` is equivalent to "whitening" the parameters: writing
+##'   \eqn{\theta = L u} where \eqn{L L^T} is `vcv` and running HMC
+##'   with an identity metric on \eqn{u}.  When `vcv` matches the
+##'   posterior covariance, the posterior of \eqn{u} has roughly unit
+##'   scale in every direction, so a single step size `epsilon` suits
+##'   all parameters, and a good choice of `epsilon` depends mainly on
+##'   the number of parameters rather than on their scales.
+##'
+##'   The matrix applies on the scale on which HMC moves, which is not
+##'   always the scale of the model's parameters.  Parameters with a
+##'   lower bound only (e.g., \eqn{(0, \infty)}) are sampled on the
+##'   scale of `log(x - lower)` and parameters bounded on both sides
+##'   on a logit scale; for these parameters `vcv` must describe the
+##'   posterior on the transformed scale.  Unbounded parameters are
+##'   not transformed.
+##'
+##'   Versions of monty before 0.4.15 used `vcv` only to draw the
+##'   momentum, which did not leave the posterior invariant for any
+##'   `vcv` other than the identity.
 ##'
 ##' @param debug Logical, indicating if we should save all
 ##'   intermediate points and their gradients.  This will add a vector
@@ -55,14 +81,18 @@ monty_sampler_hmc <- function(epsilon = 0.015, n_integration_steps = 10,
 sampler_hmc_initialise <- function(state_chain, control, model, rng) {
   pars <- state_chain$pars
   list(transform = hmc_transform(model, pars),
-       sample_momentum = hmc_momentum(control, model, pars),
+       metric = hmc_metric(control, model, pars),
        history = hmc_history_recorder(control, pars))
 }
 
 
 sampler_hmc_step <- function(state_chain, state_sampler, control, model, rng) {
+  ## Gradient of the log density with respect to the unconstrained
+  ## parameters theta, premultiplied by the inverse mass matrix so
+  ## that it can be added directly to the velocity 'v'.
+  metric <- state_sampler$metric
   gradient <- function(x) {
-    state_sampler$transform$deriv(x) * model$gradient(x)
+    metric$scale_gradient(state_sampler$transform$deriv(x) * model$gradient(x))
   }
 
   pars <- state_chain$pars
@@ -72,11 +102,14 @@ sampler_hmc_step <- function(state_chain, state_sampler, control, model, rng) {
     state_sampler$history$add(0, pars)
   }
 
-  v <- state_sampler$sample_momentum(rng)
+  ## We work with the velocity v = M^{-1} p rather than the momentum
+  ## p, where M^{-1} is the inverse mass matrix (the 'vcv'); see
+  ## hmc_metric() for details.
+  v <- metric$sample_velocity(rng)
 
   ## Compute kinetic energy at the start; we'll compare with this later at
   ## the acceptance test.
-  energy0 <- hmc_kinetic_energy(v)
+  energy0 <- metric$kinetic_energy(v)
 
   ## Make a half step for momentum at the beginning
   v <- v + control$epsilon * gradient(pars) / 2
@@ -103,7 +136,7 @@ sampler_hmc_step <- function(state_chain, state_sampler, control, model, rng) {
   ## reference v again.
 
   density_next <- model$density(pars)
-  energy_next <- hmc_kinetic_energy(v)
+  energy_next <- metric$kinetic_energy(v)
 
   ## Accept or reject the state at end of trajectory, returning
   ## either the position at the end of the trajectory or the initial
@@ -174,7 +207,7 @@ sampler_hmc_restore <- function(chain_id, state_chain, state_sampler, control,
     }
   }
   list(transform = hmc_transform(model, pars),
-       sample_momentum = hmc_momentum(control, model, pars),
+       metric = hmc_metric(control, model, pars),
        history = hmc_history_recorder(control, pars, history))
 }
 
@@ -184,16 +217,84 @@ sampler_hmc_details <- function(state, control) {
 }
 
 
-hmc_momentum <- function(control, model, pars) {
+## The metric (inverse mass matrix) for HMC.
+##
+## Write Sigma for the inverse mass matrix (the user's 'vcv', or the
+## identity if none was given).  Rather than the momentum p ~ N(0,
+## Sigma^{-1}) we track the velocity v = Sigma p, so that
+##
+##   v ~ N(0, Sigma)                  (sample_velocity)
+##   v <- v + epsilon * Sigma g / 2   (half step; scale_gradient)
+##   theta <- theta + epsilon * v     (full position step)
+##   K(v) = v' Sigma^{-1} v / 2       (kinetic_energy)
+##
+## where g is the gradient of the log density with respect to theta.
+## With Sigma = L L', these are the leapfrog updates for identity-metric
+## HMC on u = L^{-1} theta, mapped back through theta = L u: the
+## velocity of u is w = L^{-1} v, its update w + epsilon L' g / 2
+## becomes v + epsilon L L' g / 2, and |w|^2 / 2 = v' Sigma^{-1} v / 2.
+## Using 'vcv' is therefore the same as whitening the model by L.
+##
+## Returns a list of three functions:
+##
+## * sample_velocity(rng): draw a velocity (vector, or matrix with one
+##   column per parameter set)
+## * scale_gradient(g): compute Sigma g
+## * kinetic_energy(v): compute v' Sigma^{-1} v / 2 (one value per
+##   parameter set)
+hmc_metric <- function(control, model, pars) {
   if (is.null(control$vcv)) {
     n_pars <- length(model$parameters)
-    sample_momentum <- function(rng) {
-      monty_random_n_normal(n_pars, 0, 1, rng)
+    return(list(
+      sample_velocity = function(rng) monty_random_n_normal(n_pars, 0, 1, rng),
+      scale_gradient = identity,
+      kinetic_energy = hmc_kinetic_energy))
+  }
+
+  ## This returns either an n x n matrix (one parameter set) or an
+  ## n x n x m array (m parameter sets, e.g., parallel tempering or
+  ## simultaneous sampling); 'vcv' has been checked to be symmetric
+  ## and positive definite so can be inverted.
+  vcv <- sampler_validate_vcv(control$vcv, pars)
+
+  if (length(dim(vcv)) == 2) {
+    precision <- solve(vcv)
+    scale_gradient <- function(g) {
+      if (is.matrix(g)) vcv %*% g else drop(vcv %*% g)
+    }
+    kinetic_energy <- function(v) {
+      if (is.matrix(v)) {
+        colSums(v * (precision %*% v)) / 2
+      } else {
+        sum(v * drop(precision %*% v)) / 2
+      }
     }
   } else {
-    vcv <- sampler_validate_vcv(control$vcv, pars)
-    make_rmvnorm(vcv)
+    ## One matrix per parameter set; parameter sets are in columns of
+    ## 'g' and 'v'.
+    n_sets <- dim(vcv)[[3]]
+    precision <- array(
+      vapply(seq_len(n_sets), function(i) solve(vcv[, , i]), vcv[, , 1]),
+      dim(vcv))
+    n_pars <- nrow(vcv)
+    ## Assign into 'g' (and reshape 'v') so that the single-parameter
+    ## case keeps one row per parameter and one column per set.
+    scale_gradient <- function(g) {
+      g[] <- vapply(seq_len(n_sets), function(i) drop(vcv[, , i] %*% g[, i]),
+                    numeric(n_pars))
+      g
+    }
+    kinetic_energy <- function(v) {
+      v <- matrix(v, n_pars)
+      vapply(seq_len(n_sets),
+             function(i) sum(v[, i] * drop(precision[, , i] %*% v[, i])) / 2,
+             numeric(1))
+    }
   }
+
+  list(sample_velocity = make_rmvnorm(vcv),
+       scale_gradient = scale_gradient,
+       kinetic_energy = kinetic_energy)
 }
 
 
